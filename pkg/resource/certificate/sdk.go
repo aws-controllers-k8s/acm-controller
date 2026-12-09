@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+	"time"
 
 	ackv1alpha1 "github.com/aws-controllers-k8s/runtime/apis/core/v1alpha1"
 	ackcompare "github.com/aws-controllers-k8s/runtime/pkg/compare"
@@ -368,14 +369,8 @@ func (rm *resourceManager) sdkFind(
 	rm.setStatusDefaults(ko)
 	if ko.Spec.ImportFrom != nil {
 		clearImportFromObservedSpecFields(&ko.Spec)
-	}
-	{
-		syncedRes, err := rm.syncImportFromSecretIfNeeded(ctx, &resource{ko: ko})
-		if err != nil {
+		if err := rm.recordImportFromCertificateFingerprints(ctx, ko); err != nil {
 			return nil, err
-		}
-		if syncedRes != nil && syncedRes.ko != nil {
-			ko = syncedRes.ko
 		}
 	}
 
@@ -569,6 +564,20 @@ func (rm *resourceManager) sdkUpdate(
 		exit(err)
 	}()
 	if delta.DifferentAt("Spec.Status.Serial") {
+		if desired.ko.Spec.ImportFrom != nil {
+			rlog.Info(
+				"TLS secret certificate out of sync with ACM certificate, re-importing",
+				"acmSerial", latest.ko.Status.Serial,
+			)
+			_, _, err := rm.ImportTlsCertificate(ctx, desired)
+			if err != nil {
+				return nil, err
+			}
+			return nil, ackrequeue.NeededAfter(
+				errors.New("waiting for ACM to observe the re-imported certificate"),
+				5*time.Second,
+			)
+		}
 		rlog.Info("Exporting certificate", "serial", *latest.ko.Status.Serial)
 		if err = rm.exportCertificate(ctx, &resource{latest.ko}); err != nil {
 			rlog.Info("failed to export certificate", "error", err)
@@ -855,99 +864,42 @@ func (rm *resourceManager) newImportCertificateInput(
 		return nil, err
 	}
 
-	{
-		var secretRef *ackv1alpha1.SecretKeyReference
-		switch "PrivateKey" {
-		case "PrivateKey":
-			secretRef = refs.PrivateKey
-		case "Certificate":
-			secretRef = refs.Certificate
-		case "CertificateChain":
-			secretRef = refs.CertificateChain
+	if refs.PrivateKey != nil {
+		tmpSecret, err := rm.secretValueFromReference(ctx, refs.PrivateKey)
+		if err != nil {
+			return nil, err
 		}
-		if secretRef != nil {
-			tmpSecret, err := rm.secretValueFromReference(ctx, secretRef)
-			if err != nil {
-				return nil, err
-			}
-			if tmpSecret != "" {
-				if "PrivateKey" == "Certificate" && refs.CertificateChain == nil {
-					cert, chain, err := splitCertificateAndChain([]byte(tmpSecret))
-					if err != nil {
-						return nil, ackerr.NewTerminalError(err)
-					}
-					input.ImportCertificateInput.Certificate = cert
-					if len(chain) > 0 {
-						input.ImportCertificateInput.CertificateChain = chain
-					}
-				} else {
-					input.ImportCertificateInput.PrivateKey = []byte(tmpSecret)
+		if tmpSecret != "" {
+			input.ImportCertificateInput.PrivateKey = []byte(tmpSecret)
+		}
+	}
+	if refs.Certificate != nil {
+		tmpSecret, err := rm.secretValueFromReference(ctx, refs.Certificate)
+		if err != nil {
+			return nil, err
+		}
+		if tmpSecret != "" {
+			if refs.CertificateChain == nil {
+				cert, chain, err := splitCertificateAndChain([]byte(tmpSecret))
+				if err != nil {
+					return nil, ackerr.NewTerminalError(err)
 				}
+				input.ImportCertificateInput.Certificate = cert
+				if len(chain) > 0 {
+					input.ImportCertificateInput.CertificateChain = chain
+				}
+			} else {
+				input.ImportCertificateInput.Certificate = []byte(tmpSecret)
 			}
 		}
 	}
-
-	{
-		var secretRef *ackv1alpha1.SecretKeyReference
-		switch "Certificate" {
-		case "PrivateKey":
-			secretRef = refs.PrivateKey
-		case "Certificate":
-			secretRef = refs.Certificate
-		case "CertificateChain":
-			secretRef = refs.CertificateChain
+	if refs.CertificateChain != nil {
+		tmpSecret, err := rm.secretValueFromReference(ctx, refs.CertificateChain)
+		if err != nil {
+			return nil, err
 		}
-		if secretRef != nil {
-			tmpSecret, err := rm.secretValueFromReference(ctx, secretRef)
-			if err != nil {
-				return nil, err
-			}
-			if tmpSecret != "" {
-				if "Certificate" == "Certificate" && refs.CertificateChain == nil {
-					cert, chain, err := splitCertificateAndChain([]byte(tmpSecret))
-					if err != nil {
-						return nil, ackerr.NewTerminalError(err)
-					}
-					input.ImportCertificateInput.Certificate = cert
-					if len(chain) > 0 {
-						input.ImportCertificateInput.CertificateChain = chain
-					}
-				} else {
-					input.ImportCertificateInput.Certificate = []byte(tmpSecret)
-				}
-			}
-		}
-	}
-
-	{
-		var secretRef *ackv1alpha1.SecretKeyReference
-		switch "CertificateChain" {
-		case "PrivateKey":
-			secretRef = refs.PrivateKey
-		case "Certificate":
-			secretRef = refs.Certificate
-		case "CertificateChain":
-			secretRef = refs.CertificateChain
-		}
-		if secretRef != nil {
-			tmpSecret, err := rm.secretValueFromReference(ctx, secretRef)
-			if err != nil {
-				return nil, err
-			}
-			if tmpSecret != "" {
-				if "CertificateChain" == "Certificate" && refs.CertificateChain == nil {
-					cert, chain, err := splitCertificateAndChain([]byte(tmpSecret))
-					if err != nil {
-						return nil, ackerr.NewTerminalError(err)
-					}
-					input.ImportCertificateInput.Certificate = cert
-					if len(chain) > 0 {
-						input.ImportCertificateInput.CertificateChain = chain
-					}
-				} else {
-					input.ImportCertificateInput.CertificateChain = []byte(tmpSecret)
-				}
-			}
+		if tmpSecret != "" {
+			input.ImportCertificateInput.CertificateChain = []byte(tmpSecret)
 		}
 	}
 

@@ -19,7 +19,9 @@ import (
 	"crypto/ecdsa"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -41,12 +43,6 @@ import (
 const (
 	// DNS validation only works for up to 5 chained CNAME records
 	limitDomainValidationOptionsPublic = 5
-	// tlsCertificateSecretDataKey is the secret data key for the certificate when
-	// importing from a Kubernetes TLS Secret via importFrom.
-	tlsCertificateSecretDataKey = "tls.crt"
-	// tlsPrivateKeySecretDataKey is the secret data key for the private key when
-	// importing from a Kubernetes TLS Secret via importFrom.
-	tlsPrivateKeySecretDataKey = "tls.key"
 )
 
 var (
@@ -97,11 +93,11 @@ func importSecretRefsFromSpec(certSpec svcapitypes.CertificateSpec) (*importSecr
 	if certSpec.ImportFrom != nil {
 		certRef := ackv1alpha1.SecretKeyReference{
 			SecretReference: certSpec.ImportFrom.SecretReference,
-			Key:             tlsCertificateSecretDataKey,
+			Key:             ackv1alpha1.TLSSecretCertificateKey,
 		}
 		keyRef := ackv1alpha1.SecretKeyReference{
 			SecretReference: certSpec.ImportFrom.SecretReference,
-			Key:             tlsPrivateKeySecretDataKey,
+			Key:             ackv1alpha1.TLSSecretPrivateKeyKey,
 		}
 		return &importSecretRefs{
 			Certificate: &certRef,
@@ -124,27 +120,9 @@ func (rm *resourceManager) secretValueFromReference(
 	}
 	value, err := rm.rr.SecretValueFromReference(ctx, ref)
 	if err != nil {
-		return "", ackrequeue.Needed(err)
+		return "", ackrequeue.NeededAfter(err, 30*time.Second)
 	}
 	return value, nil
-}
-
-func validateImportFromExclusivity(certSpec svcapitypes.CertificateSpec) error {
-	if certSpec.ImportFrom == nil {
-		return nil
-	}
-	// Tags are excluded because the controller injects default tags via
-	// EnsureTags before create. Request fields populated from ACM are cleared
-	// before this validation when importFrom manages an existing certificate.
-	if certSpec.Certificate != nil || certSpec.PrivateKey != nil || certSpec.CertificateChain != nil ||
-		certSpec.ExportTo != nil ||
-		certSpec.CertificateAuthorityARN != nil || certSpec.CertificateAuthorityRef != nil ||
-		certSpec.DomainName != nil || len(certSpec.DomainValidationOptions) > 0 ||
-		certSpec.KeyAlgorithm != nil || certSpec.Options != nil ||
-		len(certSpec.SubjectAlternativeNames) > 0 {
-		return ackerr.NewTerminalError(errors.New("importFrom cannot be set with certificate request, export, or opaque secret import fields"))
-	}
-	return nil
 }
 
 func clearImportFromObservedSpecFields(certSpec *svcapitypes.CertificateSpec) {
@@ -203,9 +181,6 @@ func (rm *resourceManager) ImportTlsCertificate(ctx context.Context, r *resource
 		if r.ko.Status.ACKResourceMetadata != nil && r.ko.Status.ACKResourceMetadata.ARN != nil {
 			clearImportFromObservedSpecFields(&certSpec)
 		}
-		if err := validateImportFromExclusivity(certSpec); err != nil {
-			return nil, false, err
-		}
 		if certSpec.ImportFrom == nil && (certSpec.DomainName != nil || len(certSpec.DomainValidationOptions) > 0 || certSpec.KeyAlgorithm != nil ||
 			len(certSpec.SubjectAlternativeNames) > 0 || certSpec.Options != nil) {
 			return nil, false, ackerr.NewTerminalError(errors.New("cannot set fields used for requesting a certificate when importing a certificate"))
@@ -260,17 +235,6 @@ func (rm *resourceManager) importCertificate(
 	return created, nil
 }
 
-func isImportFromManagedCertificate(r *resource) bool {
-	if r == nil || r.ko == nil || r.ko.Spec.ImportFrom == nil {
-		return false
-	}
-	if r.ko.Status.ACKResourceMetadata == nil || r.ko.Status.ACKResourceMetadata.ARN == nil {
-		return false
-	}
-	return r.ko.Status.Type != nil &&
-		*r.ko.Status.Type == string(svcapitypes.CertificateType_IMPORTED)
-}
-
 func parseLeafCertificate(pemData []byte) (*x509.Certificate, error) {
 	certPEM, _, err := splitCertificateAndChain(pemData)
 	if err != nil {
@@ -305,9 +269,12 @@ func (rm *resourceManager) importFromSecretLeafCertificate(
 	return parseLeafCertificate([]byte(pemData))
 }
 
-// certificatesMatch compares the complete DER-encoded leaf certificates.
-func certificatesMatch(a, b *x509.Certificate) bool {
-	return a != nil && b != nil && bytes.Equal(a.Raw, b.Raw)
+func certificateFingerprint(cert *x509.Certificate) string {
+	if cert == nil {
+		return ""
+	}
+	sum := sha256.Sum256(cert.Raw)
+	return hex.EncodeToString(sum[:])
 }
 
 func (rm *resourceManager) getACMLeafCertificate(
@@ -350,65 +317,28 @@ func setImportCertificateARN(input *svcsdk.ImportCertificateInput, r *resource) 
 	}
 }
 
-// syncImportFromSecretIfNeeded performs at most one re-import per read. The
-// next scheduled reconciliation observes ACM again, avoiding recursive sdkFind
-// calls while ACM propagates the replacement certificate.
-func (rm *resourceManager) syncImportFromSecretIfNeeded(
+func (rm *resourceManager) recordImportFromCertificateFingerprints(
 	ctx context.Context,
-	r *resource,
-) (*resource, error) {
-	return rm.syncImportFromSecretWithImporter(
-		ctx,
-		r,
-		rm.getACMLeafCertificate,
-		rm.ImportTlsCertificate,
-	)
-}
-
-type getACMLeafCertificateFunc func(
-	context.Context,
-	*resource,
-) (*x509.Certificate, error)
-
-type importTLSCertificateFunc func(
-	context.Context,
-	*resource,
-) (*resource, bool, error)
-
-func (rm *resourceManager) syncImportFromSecretWithImporter(
-	ctx context.Context,
-	r *resource,
-	getACMCertificate getACMLeafCertificateFunc,
-	importCertificate importTLSCertificateFunc,
-) (*resource, error) {
-	if !isImportFromManagedCertificate(r) {
-		return r, nil
+	ko *svcapitypes.Certificate,
+) error {
+	if ko.Spec.ImportFrom == nil {
+		return nil
 	}
-
-	leafCert, err := rm.importFromSecretLeafCertificate(ctx, r.ko.Spec)
+	if ko.Status.Type == nil ||
+		*ko.Status.Type != string(svcapitypes.CertificateType_IMPORTED) {
+		return nil
+	}
+	secretLeaf, err := rm.importFromSecretLeafCertificate(ctx, ko.Spec)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	acmCert, err := getACMCertificate(ctx, r)
+	acmLeaf, err := rm.getACMLeafCertificate(ctx, &resource{ko: ko})
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if certificatesMatch(leafCert, acmCert) {
-		return r, nil
-	}
-
-	rlog := ackrtlog.FromContext(ctx)
-	rlog.Info(
-		"TLS secret certificate does not match ACM certificate, re-importing",
-	)
-	_, _, err = importCertificate(ctx, r)
-	if err != nil {
-		return nil, err
-	}
-	return nil, ackrequeue.NeededAfter(
-		errors.New("waiting for ACM to observe the re-imported certificate"),
-		5*time.Second,
-	)
+	setImportFromObservedSecretFingerprint(ko, certificateFingerprint(secretLeaf))
+	setImportFromObservedACMFingerprint(ko, certificateFingerprint(acmLeaf))
+	return nil
 }
 
 // importCertificateInput exists as a workaround for a limitation in code-generator.
@@ -577,6 +507,30 @@ func compareDomainName(
 // compareExportedSerial adds a delta when the issued certificate's serial
 // differs from the serial last exported to spec.exportTo, covering both the
 // first issuance and every renewal.
+// compareImportFromSecretSerial adds a delta when the TLS secret and ACM leaf
+// certificate fingerprints recorded on ReadOne differ.
+func compareImportFromSecretSerial(
+	delta *ackcompare.Delta,
+	a *resource,
+	b *resource,
+) {
+	if a.ko.Spec.ImportFrom == nil {
+		return
+	}
+	if b.ko.Status.Type == nil ||
+		*b.ko.Status.Type != string(svcapitypes.CertificateType_IMPORTED) {
+		return
+	}
+	secretFP := b.ko.GetAnnotations()[svcapitypes.ImportFromObservedSecretFingerprintAnnotation]
+	acmFP := b.ko.GetAnnotations()[svcapitypes.ImportFromObservedACMFingerprintAnnotation]
+	if secretFP == "" || acmFP == "" {
+		return
+	}
+	if secretFP != acmFP {
+		delta.Add("Spec.Status.Serial", secretFP, acmFP)
+	}
+}
+
 func compareExportedSerial(
 	delta *ackcompare.Delta,
 	a *resource,
@@ -603,5 +557,23 @@ func setExportedSerial(ko *svcapitypes.Certificate, serial string) {
 		annotations = map[string]string{}
 	}
 	annotations[svcapitypes.ExportedSerialAnnotation] = serial
+	ko.SetAnnotations(annotations)
+}
+
+func setImportFromObservedSecretFingerprint(ko *svcapitypes.Certificate, fingerprint string) {
+	annotations := ko.GetAnnotations()
+	if annotations == nil {
+		annotations = map[string]string{}
+	}
+	annotations[svcapitypes.ImportFromObservedSecretFingerprintAnnotation] = fingerprint
+	ko.SetAnnotations(annotations)
+}
+
+func setImportFromObservedACMFingerprint(ko *svcapitypes.Certificate, fingerprint string) {
+	annotations := ko.GetAnnotations()
+	if annotations == nil {
+		annotations = map[string]string{}
+	}
+	annotations[svcapitypes.ImportFromObservedACMFingerprintAnnotation] = fingerprint
 	ko.SetAnnotations(annotations)
 }

@@ -47,7 +47,14 @@ func (f *fakeReconciler) SecretValueFromReference(
 	_ context.Context,
 	ref *ackv1alpha1.SecretKeyReference,
 ) (string, error) {
-	return f.secretValues[ref.Key], nil
+	if f.secretValues == nil {
+		return "", errors.New("secret not found")
+	}
+	value, ok := f.secretValues[ref.Key]
+	if !ok {
+		return "", errors.New("secret not found")
+	}
+	return value, nil
 }
 
 func (f *fakeReconciler) WriteToSecret(
@@ -96,58 +103,15 @@ func TestImportSecretRefsFromSpec(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if refs.Certificate.Key != tlsCertificateSecretDataKey {
+	if refs.Certificate.Key != ackv1alpha1.TLSSecretCertificateKey {
 		t.Fatalf("certificate key = %q", refs.Certificate.Key)
 	}
-	if refs.PrivateKey.Key != tlsPrivateKeySecretDataKey {
+	if refs.PrivateKey.Key != ackv1alpha1.TLSSecretPrivateKeyKey {
 		t.Fatalf("private key = %q", refs.PrivateKey.Key)
 	}
 	if refs.Certificate.Name != "tls-secret" ||
 		refs.PrivateKey.Name != "tls-secret" {
 		t.Fatal("secret name was not preserved")
-	}
-}
-
-func TestValidateImportFromExclusivity(t *testing.T) {
-	importFrom := &ackv1alpha1.TLSSecretReference{}
-	importFrom.Name = "tls-secret"
-	domainName := "example.com"
-	certificate := &ackv1alpha1.SecretKeyReference{Key: "certificate"}
-
-	tests := []struct {
-		name    string
-		spec    svcapitypes.CertificateSpec
-		wantErr bool
-	}{
-		{
-			name: "importFrom only",
-			spec: svcapitypes.CertificateSpec{ImportFrom: importFrom},
-		},
-		{
-			name: "domain name conflict",
-			spec: svcapitypes.CertificateSpec{
-				ImportFrom: importFrom,
-				DomainName: &domainName,
-			},
-			wantErr: true,
-		},
-		{
-			name: "opaque certificate conflict",
-			spec: svcapitypes.CertificateSpec{
-				ImportFrom:  importFrom,
-				Certificate: certificate,
-			},
-			wantErr: true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			err := validateImportFromExclusivity(tt.spec)
-			if (err != nil) != tt.wantErr {
-				t.Fatalf("error = %v, wantErr %v", err, tt.wantErr)
-			}
-		})
 	}
 }
 
@@ -197,111 +161,61 @@ func TestSplitCertificateAndChain(t *testing.T) {
 	}
 }
 
-func TestSyncImportFromSecretIfNeededAlreadySynced(t *testing.T) {
-	certificatePEM := testCertificatePEM(t, 42)
-	acmCertificate, err := parseLeafCertificate(certificatePEM)
-	if err != nil {
-		t.Fatal(err)
-	}
-	importFrom := &ackv1alpha1.TLSSecretReference{}
-	importFrom.Name = "tls-secret"
-	arn := ackv1alpha1.AWSResourceName("arn:aws:acm:region:account:certificate/id")
-	certificateType := string(svcapitypes.CertificateType_IMPORTED)
-	r := &resource{ko: &svcapitypes.Certificate{
-		Spec: svcapitypes.CertificateSpec{ImportFrom: importFrom},
-		Status: svcapitypes.CertificateStatus{
-			ACKResourceMetadata: &ackv1alpha1.ResourceMetadata{ARN: &arn},
-			Type:                &certificateType,
-		},
-	}}
-	rm := &resourceManager{rr: &fakeReconciler{
-		secretValues: map[string]string{
-			tlsCertificateSecretDataKey: string(certificatePEM),
-		},
-	}}
-
-	importCalls := 0
-	got, err := rm.syncImportFromSecretWithImporter(
-		context.Background(),
-		r,
-		func(context.Context, *resource) (*x509.Certificate, error) {
-			return acmCertificate, nil
-		},
-		func(context.Context, *resource) (*resource, bool, error) {
-			importCalls++
-			return r, true, nil
-		},
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got != r {
-		t.Fatal("already-synced resource should be returned unchanged")
-	}
-	if importCalls != 0 {
-		t.Fatalf("import calls = %d, want 0", importCalls)
-	}
-}
-
-func TestSyncImportFromSecretIfNeededReimportsOnceAndRequeues(t *testing.T) {
-	certificatePEM := testCertificatePEM(t, 42)
-	acmCertificatePEM := testCertificatePEM(t, 42)
-	acmCertificate, err := parseLeafCertificate(acmCertificatePEM)
-	if err != nil {
-		t.Fatal(err)
-	}
-	secretCertificate, err := parseLeafCertificate(certificatePEM)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if secretCertificate.SerialNumber.Cmp(acmCertificate.SerialNumber) != 0 {
-		t.Fatal("test certificates must share a serial number")
-	}
-	if certificatesMatch(secretCertificate, acmCertificate) {
-		t.Fatal("test certificates must have different DER encodings")
-	}
-	importFrom := &ackv1alpha1.TLSSecretReference{}
-	importFrom.Name = "tls-secret"
-	arn := ackv1alpha1.AWSResourceName("arn:aws:acm:region:account:certificate/id")
-	certificateType := string(svcapitypes.CertificateType_IMPORTED)
-	r := &resource{ko: &svcapitypes.Certificate{
-		Spec: svcapitypes.CertificateSpec{ImportFrom: importFrom},
-		Status: svcapitypes.CertificateStatus{
-			ACKResourceMetadata: &ackv1alpha1.ResourceMetadata{ARN: &arn},
-			Type:                &certificateType,
-		},
-	}}
-	rm := &resourceManager{rr: &fakeReconciler{
-		secretValues: map[string]string{
-			tlsCertificateSecretDataKey: string(certificatePEM),
-		},
-	}}
-	importCalls := 0
-
-	got, err := rm.syncImportFromSecretWithImporter(
-		context.Background(),
-		r,
-		func(context.Context, *resource) (*x509.Certificate, error) {
-			return acmCertificate, nil
-		},
-		func(
-			context.Context,
-			*resource,
-		) (*resource, bool, error) {
-			importCalls++
-			return r, true, nil
-		},
-	)
-
-	if got != nil {
-		t.Fatal("stale observed resource must not be returned after re-import")
-	}
-	if importCalls != 1 {
-		t.Fatalf("import calls = %d, want 1", importCalls)
-	}
+func TestSecretValueFromReferenceRequeuesAfterDelay(t *testing.T) {
+	rm := &resourceManager{rr: &fakeReconciler{secretValues: map[string]string{}}}
+	_, err := rm.secretValueFromReference(context.Background(), &ackv1alpha1.SecretKeyReference{
+		Key: ackv1alpha1.TLSSecretCertificateKey,
+	})
 	var requeueErr *ackrequeue.RequeueNeededAfter
 	if !errors.As(err, &requeueErr) {
 		t.Fatalf("error = %T, want RequeueNeededAfter", err)
+	}
+	if requeueErr.Duration() < 30*time.Second {
+		t.Fatalf("requeue duration = %v, want at least 30s", requeueErr.Duration())
+	}
+}
+
+func TestCompareImportFromSecretSerial(t *testing.T) {
+	importFrom := &ackv1alpha1.TLSSecretReference{}
+	importFrom.Name = "tls-secret"
+	certificateType := string(svcapitypes.CertificateType_IMPORTED)
+	fingerprints := func(secretFP, acmFP string) map[string]string {
+		return map[string]string{
+			svcapitypes.ImportFromObservedSecretFingerprintAnnotation: secretFP,
+			svcapitypes.ImportFromObservedACMFingerprintAnnotation:     acmFP,
+		}
+	}
+	cases := []struct {
+		name        string
+		importFrom  bool
+		annotations map[string]string
+		wantDelta   bool
+	}{
+		{"no importFrom", false, fingerprints("a", "b"), false},
+		{"missing fingerprints", true, nil, false},
+		{"in sync", true, fingerprints("same", "same"), false},
+		{"out of sync", true, fingerprints("secret", "acm"), true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ko := &svcapitypes.Certificate{
+				Spec: svcapitypes.CertificateSpec{},
+				Status: svcapitypes.CertificateStatus{
+					Type: &certificateType,
+				},
+			}
+			if tc.importFrom {
+				ko.Spec.ImportFrom = importFrom
+			}
+			ko.SetAnnotations(tc.annotations)
+			b := &resource{ko: ko}
+			a := &resource{ko: ko.DeepCopy()}
+			delta := ackcompare.NewDelta()
+			compareImportFromSecretSerial(delta, a, b)
+			if got := delta.DifferentAt("Spec.Status.Serial"); got != tc.wantDelta {
+				t.Fatalf("DifferentAt(Spec.Status.Serial) = %v, want %v", got, tc.wantDelta)
+			}
+		})
 	}
 }
 
