@@ -24,4 +24,18 @@ var (
 	// This annotation is only applied by the acm-controller. Removing it
 	// forces the certificate to be exported again on the next reconcile.
 	ExportedSerialAnnotation = fmt.Sprintf("%s/exported-serial", GroupVersion.Group)
+	// ImportFromObservedSecretFingerprintAnnotation stores a fingerprint of the
+	// leaf certificate read from spec.importFrom on the last ReadOne.
+	ImportFromObservedSecretFingerprintAnnotation = fmt.Sprintf(
+		"%s/import-from-observed-secret-fingerprint",
+		GroupVersion.Group,
+	)
+	// ImportFromObservedACMFingerprintAnnotation stores a fingerprint of the
+	// leaf certificate returned by ACM GetCertificate on the last ReadOne. When
+	// it differs from ImportFromObservedSecretFingerprintAnnotation, the
+	// controller re-imports during sdkUpdate.
+	ImportFromObservedACMFingerprintAnnotation = fmt.Sprintf(
+		"%s/import-from-observed-acm-fingerprint",
+		GroupVersion.Group,
+	)
 )

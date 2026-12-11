@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+	"time"
 
 	ackv1alpha1 "github.com/aws-controllers-k8s/runtime/apis/core/v1alpha1"
 	ackcompare "github.com/aws-controllers-k8s/runtime/pkg/compare"
@@ -366,6 +367,13 @@ func (rm *resourceManager) sdkFind(
 	}
 
 	rm.setStatusDefaults(ko)
+	if ko.Spec.ImportFrom != nil {
+		clearImportFromObservedSpecFields(&ko.Spec)
+		if err := rm.recordImportFromCertificateFingerprints(ctx, ko); err != nil {
+			return nil, err
+		}
+	}
+
 	return &resource{ko}, nil
 }
 
@@ -405,7 +413,7 @@ func (rm *resourceManager) sdkCreate(
 	defer func() {
 		exit(err)
 	}()
-	created, isImport, err := rm.maybeImportCertificate(ctx, desired)
+	created, isImport, err := rm.ImportTlsCertificate(ctx, desired)
 	if err != nil {
 		return nil, err
 	}
@@ -556,6 +564,20 @@ func (rm *resourceManager) sdkUpdate(
 		exit(err)
 	}()
 	if delta.DifferentAt("Spec.Status.Serial") {
+		if desired.ko.Spec.ImportFrom != nil {
+			rlog.Info(
+				"TLS secret certificate out of sync with ACM certificate, re-importing",
+				"acmSerial", latest.ko.Status.Serial,
+			)
+			_, _, err := rm.ImportTlsCertificate(ctx, desired)
+			if err != nil {
+				return nil, err
+			}
+			return nil, ackrequeue.NeededAfter(
+				errors.New("waiting for ACM to observe the re-imported certificate"),
+				5*time.Second,
+			)
+		}
 		rlog.Info("Exporting certificate", "serial", *latest.ko.Status.Serial)
 		if err = rm.exportCertificate(ctx, &resource{latest.ko}); err != nil {
 			rlog.Info("failed to export certificate", "error", err)
@@ -837,36 +859,52 @@ func (rm *resourceManager) newImportCertificateInput(
 		input.Tags = inputf4
 	}
 
-	{
-		tmpSecret, err := rm.rr.SecretValueFromReference(ctx, r.ko.Spec.PrivateKey)
+	refs, err := importSecretRefsFromSpec(r.ko.Spec)
+	if err != nil {
+		return nil, err
+	}
+
+	if refs.PrivateKey != nil {
+		tmpSecret, err := rm.secretValueFromReference(ctx, refs.PrivateKey)
 		if err != nil {
-			return nil, ackrequeue.Needed(err)
+			return nil, err
 		}
 		if tmpSecret != "" {
 			input.ImportCertificateInput.PrivateKey = []byte(tmpSecret)
 		}
 	}
-
-	{
-		tmpSecret, err := rm.rr.SecretValueFromReference(ctx, r.ko.Spec.Certificate)
+	if refs.Certificate != nil {
+		tmpSecret, err := rm.secretValueFromReference(ctx, refs.Certificate)
 		if err != nil {
-			return nil, ackrequeue.Needed(err)
+			return nil, err
 		}
 		if tmpSecret != "" {
-			input.ImportCertificateInput.Certificate = []byte(tmpSecret)
+			if refs.CertificateChain == nil {
+				cert, chain, err := splitCertificateAndChain([]byte(tmpSecret))
+				if err != nil {
+					return nil, ackerr.NewTerminalError(err)
+				}
+				input.ImportCertificateInput.Certificate = cert
+				if len(chain) > 0 {
+					input.ImportCertificateInput.CertificateChain = chain
+				}
+			} else {
+				input.ImportCertificateInput.Certificate = []byte(tmpSecret)
+			}
 		}
 	}
-
-	{
-		tmpSecret, err := rm.rr.SecretValueFromReference(ctx, r.ko.Spec.CertificateChain)
+	if refs.CertificateChain != nil {
+		tmpSecret, err := rm.secretValueFromReference(ctx, refs.CertificateChain)
 		if err != nil {
-			return nil, ackrequeue.Needed(err)
+			return nil, err
 		}
 		if tmpSecret != "" {
 			input.ImportCertificateInput.CertificateChain = []byte(tmpSecret)
 		}
 	}
 
+	setImportCertificateARN(input.ImportCertificateInput, r)
+	finalizeImportCertificateInput(input.ImportCertificateInput)
 	return input.ImportCertificateInput, nil
 }
 

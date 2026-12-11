@@ -1,4 +1,18 @@
     if delta.DifferentAt("Spec.Status.Serial") {
+        if desired.ko.Spec.ImportFrom != nil {
+            rlog.Info(
+                "TLS secret certificate out of sync with ACM certificate, re-importing",
+                "acmSerial", latest.ko.Status.Serial,
+            )
+            _, _, err := rm.ImportTlsCertificate(ctx, desired)
+            if err != nil {
+                return nil, err
+            }
+            return nil, ackrequeue.NeededAfter(
+                errors.New("waiting for ACM to observe the re-imported certificate"),
+                5*time.Second,
+            )
+        }
         rlog.Info("Exporting certificate", "serial", *latest.ko.Status.Serial)
         if err = rm.exportCertificate(ctx, &resource{latest.ko}); err != nil {
             rlog.Info("failed to export certificate", "error", err)

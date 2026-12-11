@@ -24,17 +24,50 @@ func (rm *resourceManager) new{{ $inputShapeName }}(
 ) (*svcsdk.{{ $inputShapeName }}, error) {
     input := &importCertificateInput{ImportCertificateInput: &svcsdk.ImportCertificateInput{}}
 {{ GoCodeSetSDKForStruct $CRD "" "input" $inputRef "" "r.ko.Spec" 1 }}
-    {{range $fieldName := Each "PrivateKey" "Certificate" "CertificateChain"}}
-    {
-        tmpSecret, err := rm.rr.SecretValueFromReference(ctx, r.ko.Spec.{{$fieldName}})
+    refs, err := importSecretRefsFromSpec(r.ko.Spec)
+    if err != nil {
+        return nil, err
+    }
+    if refs.PrivateKey != nil {
+        tmpSecret, err := rm.secretValueFromReference(ctx, refs.PrivateKey)
         if err != nil {
-            return nil, ackrequeue.Needed(err)
+            return nil, err
         }
         if tmpSecret != "" {
-            input.ImportCertificateInput.{{$fieldName}} = []byte(tmpSecret)
+            input.ImportCertificateInput.PrivateKey = []byte(tmpSecret)
         }
     }
-    {{end}}
+    if refs.Certificate != nil {
+        tmpSecret, err := rm.secretValueFromReference(ctx, refs.Certificate)
+        if err != nil {
+            return nil, err
+        }
+        if tmpSecret != "" {
+            if refs.CertificateChain == nil {
+                cert, chain, err := splitCertificateAndChain([]byte(tmpSecret))
+                if err != nil {
+                    return nil, ackerr.NewTerminalError(err)
+                }
+                input.ImportCertificateInput.Certificate = cert
+                if len(chain) > 0 {
+                    input.ImportCertificateInput.CertificateChain = chain
+                }
+            } else {
+                input.ImportCertificateInput.Certificate = []byte(tmpSecret)
+            }
+        }
+    }
+    if refs.CertificateChain != nil {
+        tmpSecret, err := rm.secretValueFromReference(ctx, refs.CertificateChain)
+        if err != nil {
+            return nil, err
+        }
+        if tmpSecret != "" {
+            input.ImportCertificateInput.CertificateChain = []byte(tmpSecret)
+        }
+    }
+    setImportCertificateARN(input.ImportCertificateInput, r)
+    finalizeImportCertificateInput(input.ImportCertificateInput)
     return input.ImportCertificateInput, nil
 }
 {{ end }}
